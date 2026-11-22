@@ -64,6 +64,15 @@ def gre(frame,key=None,dst='10.254.200.1'):
     ip=ip[:10]+struct.pack('!H',ip_checksum(ip))+ip[12:]
     return b'\x02\0\0\0\0\x01'+bytes.fromhex('dca632d54f7f')+b'\x08\x00'+ip+g
 
+def vxlan(inner,dst='20.83.31.82',dport=4789,flags=0x08,frag=0):
+    # GRE packet wrapped in VXLAN (UDP 4789), as the Pi sends it across NAT/clouds.
+    v=struct.pack('!B3sI',flags,b'\0\0\0',0x8200<<8)+inner
+    u=struct.pack('!HHHH',49152,dport,8+len(v),0)+v
+    d=bytes(int(x) for x in dst.split('.'))
+    ip=struct.pack('!BBHHHBBH4s4s',0x45,0,20+len(u),2,frag,64,17,0,bytes([104,185,158,6]),d)
+    ip=ip[:10]+struct.pack('!H',ip_checksum(ip))+ip[12:]
+    return bytes.fromhex('001122334455')+bytes.fromhex('66778899aabb')+b'\x08\x00'+ip+u
+
 def key(mhz,dbm):
     return (mhz<<16)|(dbm&0xffff)
 
@@ -172,8 +181,8 @@ def main():
     oth={c['uid'] for c in conns if c.get('id.resp_p')==6000}
     assert len(oth)==1 and set(rid[-1].get('wireless_related_uids',[]))==oth,(rid,conns)
     cases+=1
-    # The same inner flow outside the wireless feed (GRE to a non-decoy) is not linked.
-    rows,conns=run(eth_capture([gre(strip(beacon(b'TELLO-58ECCC')))]+[gre(udp_data(1,AP,STA,AP,8890,8889,i,phone,drone),dst='10.9.9.9') for i in range(3)]),WIRELESS,live=True)
+    # The same inner flow outside the wireless feed (GRE to a destination gre_decoys excludes) is not linked.
+    rows,conns=run(eth_capture([gre(strip(beacon(b'TELLO-58ECCC')))]+[gre(udp_data(1,AP,STA,AP,8890,8889,i,phone,drone),dst='10.9.9.9') for i in range(3)]),WIRELESS+'redef DroneRadio::gre_decoys = { 10.254.200.1 };\n',live=True)
     assert conns and not any('wireless_related_uids' in r for r in rows),(rows,conns)
     cases+=1
     # Remote ID serial -> manufacturer from the built-in 4-character codes.
@@ -188,10 +197,29 @@ def main():
         r=by(rows,'remote-id')[-1]
         assert r['likely_manufacturer']=='unknown' and 'remoteid_manufacturer' not in r,r
     cases+=2
-    # GRE to an address that is not a configured decoy is ignored.
-    rows,_=run(eth_capture([gre(strip(beacon(b'TELLO-58ECCC')),dst='10.9.9.9'),gre(strip(rid_beacon()),dst='10.9.9.9')]),WIRELESS,live=True)
+    # GRE to any destination is accepted by default (the forwarder's target is free).
+    pkts=[gre(strip(beacon(b'TELLO-58ECCC')),dst='10.9.9.9'),gre(strip(rid_beacon()),dst='10.9.9.9')]
+    rows,_=run(eth_capture(pkts),WIRELESS,live=True)
+    assert by(rows,'802.11') and by(rows,'remote-id'),rows
+    cases+=1
+    # ...unless gre_decoys restricts it.
+    rows,_=run(eth_capture(pkts),WIRELESS+'redef DroneRadio::gre_decoys = { 10.254.200.1 };\n',live=True)
     assert not by(rows,'802.11') and not by(rows,'remote-id'),rows
     cases+=1
+    # VXLAN-wrapped GRE: same results as plain GRE, key metadata kept.
+    rows,_=run(eth_capture([vxlan(gre(strip(beacon(b'TELLO-58ECCC')),key(5745,-61))),vxlan(gre(strip(rid_beacon())))]),WIRELESS,live=True)
+    ap=by(rows,'802.11')
+    assert ap and ap[0]['wireless_channel_mhz']==5745 and ap[0]['wireless_signal_dbm_last']==-61,rows
+    assert by(rows,'remote-id')[-1]['remoteid_ua_id']=='1581F5FKD229400000AA',rows
+    cases+=1
+    # VXLAN ignored: other port, missing I flag, later fragment, or vxlan_input off.
+    for p,extra in ((vxlan(gre(strip(beacon(b'TELLO-58ECCC'))),dport=4790),''),
+                    (vxlan(gre(strip(beacon(b'TELLO-58ECCC'))),flags=0),''),
+                    (vxlan(gre(strip(beacon(b'TELLO-58ECCC'))),frag=185),''),
+                    (vxlan(gre(strip(beacon(b'TELLO-58ECCC')))),'redef DroneRadio::vxlan_input = F;\n')):
+        rows,_=run(eth_capture([p]),WIRELESS+extra,live=True)
+        assert not by(rows,'802.11'),(extra,rows)
+        cases+=1
     # The default package includes wireless input, with no extra load line.
     rows,_=run(capture([beacon(b'TELLO-58ECCC'),rid_beacon()]),live=True)
     assert by(rows,'802.11') and by(rows,'remote-id'),rows;cases+=1

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.19.0
+
+- Wireless input also accepts the GRE 0x8200 stream **wrapped in VXLAN** (UDP 4789,
+  `DroneRadio::vxlan_ports`; off with `redef DroneRadio::vxlan_input = F;`). Lets a
+  capture box reach a sensor across NAT or in clouds that drop GRE, such as Azure.
+- `DroneRadio::gre_decoys` now defaults to empty, meaning **any destination**, so the
+  forwarder's target can change without re-configuring sensors. To keep the old
+  behaviour: `redef DroneRadio::gre_decoys = { 10.254.200.1 };`.
 ## v0.18.0
 
 - Remote ID serial numbers identify the manufacturer: new fields

@@ -2,8 +2,9 @@
 #
 # Two inputs, both raising DroneRadio::frame:
 #   1. A monitor-mode (radiotap) capture interface, e.g. Zeek on the capture box.
-#   2. Raw 802.11 forwarded inside GRE protocol 0x8200 (Aruba format) to a decoy
-#      address and mirrored to the sensor. An optional GRE key carries channel
+#   2. Raw 802.11 forwarded inside GRE protocol 0x8200 (Aruba format), either
+#      straight to the sensor/mirror or wrapped in VXLAN (UDP 4789) so it crosses
+#      NAT and clouds that drop GRE (Azure). An optional GRE key carries channel
 #      MHz (high 16 bits) and signal dBm (low 16 bits, two's complement).
 # Uses raw_packet, which runs per packet. Disable with redef DroneRadio::enabled = F.
 #
@@ -31,8 +32,12 @@ export {
     ## Wireless input on/off. Loaded by default; set F on sensors that never see
     ## wireless frames, which disables the per-packet raw_packet handler.
     const enabled = T &redef;
-    ## Accept GRE 0x8200 frames sent to these decoy addresses.
-    const gre_decoys: set[addr] = { 10.254.200.1 } &redef;
+    ## Accept GRE 0x8200 only to these destination addresses; empty (the default)
+    ## accepts any destination, so the forwarder's target can change freely.
+    const gre_decoys: set[addr] = {} &redef;
+    ## Also unwrap VXLAN (UDP) whose inner Ethernet frame carries the GRE stream.
+    const vxlan_input = T &redef;
+    const vxlan_ports: set[port] = { 4789/udp } &redef;
 
     global byte: function(data: string, offset: count): count;
     global le16: function(data: string, offset: count): count;
@@ -184,29 +189,58 @@ function index_flow(mac: string, uid: string)
     flow_uids[mac]=flow_uids[mac]; # refresh &write_expire
     }
 
-# Only connections carried inside GRE to a configured decoy: their l2 addresses
+# Only connections carried inside GRE to an accepted destination (any, unless
+# gre_decoys restricts it), plain or inside VXLAN: their l2 addresses
 # are 802.11 MACs, not the wired Ethernet addresses of the GRE packet.
 event new_connection(c: connection) &group="drone-wireless"
     {
     if ( ! c?$tunnel ) return;
     local from_feed=F;
     for ( i in c$tunnel )
-        if ( c$tunnel[i]$tunnel_type == Tunnel::GRE && c$tunnel[i]$cid$resp_h in gre_decoys ) from_feed=T;
+        if ( c$tunnel[i]$tunnel_type == Tunnel::GRE
+             && (|gre_decoys| == 0 || c$tunnel[i]$cid$resp_h in gre_decoys) ) from_feed=T;
     if ( ! from_feed ) return;
     if ( c$orig?$l2_addr ) index_flow(c$orig$l2_addr,c$uid);
     if ( c$resp?$l2_addr ) index_flow(c$resp$l2_addr,c$uid);
     }
 
+# Ethernet [VLAN...] IPv4 UDP VXLAN, then the inner Ethernet frame goes to from_gre.
+# Only the first outer IP fragment is parsed (same rule as plain GRE).
+function from_vxlan(raw: string)
+    {
+    if ( |raw| < 14 ) return;
+    local off: count=12;
+    local et=be16(raw,off);
+    while ( (et == 0x8100 || et == 0x88a8) && |raw| >= off+6 ) { off+=4; et=be16(raw,off); }
+    off+=2;
+    if ( et != 0x0800 || |raw| < off+20 ) return;
+    local ihl=(byte(raw,off)%16)*4;
+    if ( ihl < 20 || byte(raw,off+9) != 17 ) return;
+    if ( be16(raw,off+6)%8192 != 0 ) return;                           # later fragment
+    local limit=off+be16(raw,off+2);
+    if ( limit > |raw| ) limit=|raw|;
+    local v=off+ihl+8;                                                 # UDP header
+    if ( limit < v+8+14 || (byte(raw,v)/8)%2 != 1 ) return;            # VXLAN I flag
+    from_gre(raw[v+8:limit]);
+    }
+
 event raw_packet(p: raw_pkt_hdr) &group="drone-wireless"
     {
     if ( p$l2$encap != LINK_ETHERNET ) { from_radiotap(get_current_packet()$data); return; }
-    # Cheap filter first: only GRE to a configured decoy.
-    if ( ! p?$ip || p$ip$p != 47 || p$ip$dst !in gre_decoys ) return;
-    from_gre(get_current_packet()$data);
+    # Cheap filters first: GRE (to an accepted destination) or VXLAN on its port.
+    if ( ! p?$ip ) return;
+    if ( p$ip$p == 47 )
+        {
+        if ( |gre_decoys| == 0 || p$ip$dst in gre_decoys ) from_gre(get_current_packet()$data);
+        return;
+        }
+    if ( vxlan_input && p$ip$p == 17 && p?$udp && p$udp$dport in vxlan_ports )
+        from_vxlan(get_current_packet()$data);
     }
 
 event zeek_init()
     {
     if ( ! enabled ) { disable_event_group("drone-wireless"); return; }
-    Reporter::info(fmt("drone-detector: wireless input enabled (GRE decoys %s)",gre_decoys));
+    Reporter::info(fmt("drone-detector: wireless input enabled (GRE destinations %s, VXLAN %s)",
+        |gre_decoys| == 0 ? "any" : fmt("%s",gre_decoys), vxlan_input ? fmt("%s",vxlan_ports) : "off"));
     }

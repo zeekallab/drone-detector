@@ -129,8 +129,10 @@ the same worker. Routed feeds may omit ARP; do not combine overlapping networks.
 Legitimate proxy ARP can resemble interception. [Details and exclusions](#arp-interception-pattern).
 
 **Wi-Fi** reads 802.11 frames from a monitor-mode (radiotap) capture interface, or
-from raw 802.11 forwarded inside GRE protocol 0x8200 to `DroneRadio::gre_decoys`
-(default `10.254.200.1`), with an optional GRE key carrying channel and signal. It
+from raw 802.11 forwarded inside GRE protocol 0x8200 (plain, or wrapped in VXLAN on
+`DroneRadio::vxlan_ports`, default UDP 4789), with an optional GRE key carrying
+channel and signal. GRE to any destination is accepted unless `DroneRadio::gre_decoys`
+lists the allowed ones. It
 logs a drone access-point inventory (`protocol: 802.11`), Remote ID broadcasts
 (`protocol: remote-id`) and deauthentication bursts. An ordinary Ethernet mirror
 has no 802.11 frames, so it simply logs nothing. The input uses `raw_packet`, which
@@ -441,7 +443,7 @@ reach `drone.log`; the separate [wifi-telemetry](https://github.com/zeekallab/wi
 package reports them for all networks in `wifi_findings.log`.
 
 This alert is **loaded by default**. It needs 802.11 frames: a radiotap capture
-interface, or raw 802.11 in GRE 0x8200 sent to `DroneRadio::gre_decoys`. An
+interface, or raw 802.11 in GRE 0x8200 (plain or in VXLAN). An
 ordinary Ethernet/IP mirror has no wireless management frames, so it logs
 nothing there. The raw packet handler has higher processing cost (turn it off
 with `redef DroneRadio::enabled = F;`); live Corelight support/performance has

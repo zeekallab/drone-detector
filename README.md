@@ -126,10 +126,11 @@ same worker; avoid merged networks with overlapping addresses.
 either source, with no extra load line:
 
 - a monitor-mode (radiotap) capture interface, if Zeek runs on the capture box;
-- raw 802.11 forwarded inside **GRE protocol 0x8200** to a decoy address
-  (`DroneRadio::gre_decoys`, default `10.254.200.1`) and mirrored into the sensor.
-  An optional GRE key carries channel MHz (high 16 bits) and signal dBm (low 16
-  bits, two's complement).
+- raw 802.11 forwarded inside **GRE protocol 0x8200**, sent to the sensor or a mirrored
+  address, or the same GRE packet wrapped in **VXLAN (UDP 4789)** to cross NAT and
+  clouds that drop GRE (Azure). Any destination is accepted by default; restrict with
+  `DroneRadio::gre_decoys`. An optional GRE key carries channel MHz (high 16 bits)
+  and signal dBm (low 16 bits, two's complement).
 
 Sensors that never see wireless frames can turn it off, which disables its
 per-packet `raw_packet` handler:
@@ -166,7 +167,7 @@ detectors work on monitor captures and on the GRE feed too. Those flows appear i
 `conn.log` with `tunnel_parents` set, and their `uid`s are listed in the wireless
 record's **`wireless_related_uids`** when the drone's MAC (the AP's BSSID, or the
 Remote ID transmitter) is their 802.11 source or destination. Only flows inside
-GRE to a `gre_decoys` address are linked; up to `DroneRadio::max_related_uids`
+GRE (plain or inside VXLAN) to an accepted destination (any, unless `gre_decoys` restricts it) are linked; up to `DroneRadio::max_related_uids`
 (16) per MAC, kept for `DroneRadio::flow_mac_timeout` (15 min) after the last new
 flow. A record that gains a new related flow is logged again (minute-limited, or
 in the final summary).
